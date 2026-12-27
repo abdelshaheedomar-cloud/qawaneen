@@ -146,32 +146,20 @@ h1{font-size:22px; line-height:1.3; margin:0 0 6px; text-align:center; letter-sp
 <script>
 (function(){
   "use strict";
-  var PAYLOAD_URL = "app.bin";
-  var STORE_KEY = "qanun.v1.key";
+  var PAYLOAD_URL = "app.bin";      // salt(16) | iv(12) | tag(16) | ciphertext
+  var STORE_KEY  = "qanun.v1.pw";   // الباسورد المفتكر (عشان التحديثات متطلبش كتابته تاني)
   var ITERATIONS = 310000;
   var $ = function(id){ return document.getElementById(id); };
   var card = $("card"), form = $("f"), pw = $("pw"), msg = $("msg"), go = $("go"),
       goTxt = $("go-txt"), rm = $("rm"), eye = $("eye");
 
-  var payloadCache = null; // Uint8Array: salt(16) | iv(12) | tag(16) | ciphertext
-  function b64ToBytes(b64){
-    var bin = atob(b64), n = bin.length, out = new Uint8Array(n);
-    for (var i=0;i<n;i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
+  var payloadCache = null;
   function parts(buf){
     var d = new Uint8Array(buf);
     var salt = d.subarray(0,16), iv = d.subarray(16,28), tag = d.subarray(28,44), ct = d.subarray(44);
     var body = new Uint8Array(ct.length + tag.length);
-    body.set(ct, 0); body.set(tag, ct.length);   // WebCrypto wants the GCM tag appended
+    body.set(ct, 0); body.set(tag, ct.length);   // WebCrypto expects the GCM tag appended
     return {salt:salt, iv:iv, ct:body};
-  }
-  function bytesToB64(bytes){
-    var s = "", chunk = 0x8000;
-    for (var i=0;i<bytes.length;i+=chunk){
-      s += String.fromCharCode.apply(null, bytes.subarray(i, i+chunk));
-    }
-    return btoa(s);
   }
   function loadPayload(){
     if (payloadCache) return Promise.resolve(payloadCache);
@@ -181,29 +169,16 @@ h1{font-size:22px; line-height:1.3; margin:0 0 6px; text-align:center; letter-sp
       return r.arrayBuffer();
     }).then(function(buf){ payloadCache = parts(buf); return payloadCache; });
   }
-  function deriveKey(pass, salt, iter){
+  function deriveKey(pass, salt){
     var enc = new TextEncoder();
     return crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"])
       .then(function(base){
         return crypto.subtle.deriveKey(
-          {name:"PBKDF2", salt:salt, iterations:iter, hash:"SHA-256"},
-          base, {name:"AES-GCM", length:256}, true, ["decrypt"]
+          {name:"PBKDF2", salt:salt, iterations:ITERATIONS, hash:"SHA-256"},
+          base, {name:"AES-GCM", length:256}, false, ["decrypt"]
         );
       });
   }
-  function decryptWithKey(key, iv, ct){
-    return crypto.subtle.decrypt({name:"AES-GCM", iv:iv, tagLength:128}, key, ct)
-      .then(function(buf){ return new TextDecoder("utf-8").decode(buf); });
-  }
-  function exportKeyB64(key){
-    return crypto.subtle.exportKey("raw", key).then(function(raw){
-      return bytesToB64(new Uint8Array(raw));
-    });
-  }
-  function importKeyB64(b64){
-    return crypto.subtle.importKey("raw", b64ToBytes(b64), {name:"AES-GCM"}, true, ["decrypt"]);
-  }
-
   function setBusy(on, text){
     card.classList.toggle("busy", !!on);
     go.disabled = !!on;
@@ -215,61 +190,47 @@ h1{font-size:22px; line-height:1.3; margin:0 0 6px; text-align:center; letter-sp
     msg.className = "msg" + (cls ? " " + cls : "");
   }
   function mount(html){
-    // Replace this document with the decrypted app; scripts run normally.
-    document.open();
+    document.open();          // replace this page with the decrypted app
     document.write(html);
     document.close();
   }
+  function remember(pass){
+    try { if (pass) localStorage.setItem(STORE_KEY, pass); else localStorage.removeItem(STORE_KEY); } catch(e){}
+  }
 
-  function tryUnlock(pass, remember, silent){
+  function unlock(pass, keep, silent){
     setBusy(true, "بيفتح…");
     if (!silent) say("");
     return loadPayload().then(function(p){
-      return deriveKey(pass, p.salt, ITERATIONS).then(function(key){
-        return decryptWithKey(key, p.iv, p.ct).then(function(html){
-          var store = remember === false ? Promise.resolve() : exportKeyB64(key).then(function(k){
-            try { localStorage.setItem(STORE_KEY, k); } catch(e){}
-          });
-          return store.then(function(){
-            say("تم الفتح", "ok");
-            mount(html);
-          });
-        });
+      return deriveKey(pass, p.salt).then(function(key){
+        return crypto.subtle.decrypt({name:"AES-GCM", iv:p.iv, tagLength:128}, key, p.ct);
+      }).then(function(buf){
+        var html = new TextDecoder("utf-8").decode(buf);
+        remember(keep ? pass : null);
+        say("تم الفتح", "ok");
+        mount(html);
+        return true;
       });
-    }).catch(function(err){
+    }).catch(function(){
       setBusy(false, "افتح التطبيق");
       pw.disabled = false;
-      var wrong = !silent;
-      if (wrong){
+      if (silent){
+        remember(null);
+        say("");
+      } else {
         say("الباسورد غلط. جرّب تاني.", "err");
         card.classList.remove("shake"); void card.offsetWidth; card.classList.add("shake");
-        pw.select();
-      } else {
-        try { localStorage.removeItem(STORE_KEY); } catch(e){}
-        say("");
+        try { pw.select(); } catch(e){}
       }
       return false;
     });
   }
 
-  // Auto-unlock with the remembered key.
   function autoUnlock(){
     var stored = null;
     try { stored = localStorage.getItem(STORE_KEY); } catch(e){}
     if (!stored) return false;
-    setBusy(true, "بيفتح…");
-    loadPayload().then(function(p){
-      return importKeyB64(stored).then(function(key){
-        return decryptWithKey(key, p.iv, p.ct);
-      });
-    }).then(function(html){
-      say("تم الفتح", "ok");
-      mount(html);
-    }).catch(function(){
-      try { localStorage.removeItem(STORE_KEY); } catch(e){}
-      setBusy(false, "افتح التطبيق");
-      pw.focus();
-    });
+    unlock(stored, true, true);   // بيفتح لوحده، ولو الباسورد اتغير بيرجع للقفل
     return true;
   }
 
@@ -277,7 +238,7 @@ h1{font-size:22px; line-height:1.3; margin:0 0 6px; text-align:center; letter-sp
     ev.preventDefault();
     var pass = pw.value;
     if (!pass){ say("اكتب الباسورد الأول.", "err"); pw.focus(); return; }
-    tryUnlock(pass, rm.checked, false);
+    unlock(pass, rm.checked, false);
   });
 
   eye.addEventListener("click", function(){
@@ -288,9 +249,8 @@ h1{font-size:22px; line-height:1.3; margin:0 0 6px; text-align:center; letter-sp
   });
 
   if (!autoUnlock()){
-    // warm the payload so the first try is instant
-    loadPayload().catch(function(){});
-    setTimeout(function(){ try{ pw.focus(); }catch(e){} }, 60);
+    loadPayload().catch(function(){});   // تسخين الملف عشان أول محاولة تبقى أسرع
+    setTimeout(function(){ try { pw.focus(); } catch(e){} }, 60);
   }
 })();
 </script>
